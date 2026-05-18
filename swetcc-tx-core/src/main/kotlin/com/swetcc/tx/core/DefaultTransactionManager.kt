@@ -1,0 +1,318 @@
+package com.swetcc.tx.core
+
+import java.util.UUID
+
+public class DefaultTransactionManager(
+    private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val coordinator: TransactionCoordinator = DefaultTransactionCoordinator(),
+    private val observers: List<TransactionObserver> = emptyList(),
+) : TransactionManager {
+    private val currentScopes: ThreadLocal<ArrayDeque<DefaultTransactionScope>> =
+        ThreadLocal.withInitial { ArrayDeque() }
+
+    public override fun current(): TransactionScope =
+        currentOrNull() ?: throw NoActiveTransactionException()
+
+    public override fun currentOrNull(): TransactionScope? =
+        currentScopes.get().lastOrNull()
+
+    public override fun <T> transaction(
+        propagation: TransactionPropagation,
+        block: TransactionScope.() -> T,
+    ): T =
+        when (propagation) {
+            TransactionPropagation.REQUIRED -> {
+                val existing = currentActiveScope()
+                if (existing != null) {
+                    existing.block()
+                } else {
+                    executeNewScope(block)
+                }
+            }
+
+            TransactionPropagation.REQUIRES_NEW -> executeNewScope(block)
+
+            TransactionPropagation.SUPPORTS -> {
+                val existing = currentActiveScope()
+                if (existing != null) {
+                    existing.block()
+                } else {
+                    NoTransactionScope().block()
+                }
+            }
+
+            TransactionPropagation.MANDATORY -> {
+                val existing = currentActiveScope() ?: throw NoExistingTransactionException()
+                existing.block()
+            }
+
+            TransactionPropagation.NEVER -> {
+                if (currentActiveScope() != null) {
+                    throw ExistingTransactionForbiddenException()
+                }
+                NoTransactionScope().block()
+            }
+        }
+
+    private fun <T> executeNewScope(block: TransactionScope.() -> T): T {
+        val scope = DefaultTransactionScope(id = idGenerator())
+        pushScope(scope)
+        notifyBegan(scope)
+        return try {
+            val result = scope.block()
+            if (scope.rollbackOnly) {
+                val error = RollbackOnlyTransactionException(scope.id, scope.rollbackOnlyReason)
+                rollbackAfterFailure(scope = scope, original = error)
+                notifyRolledBack(scope)
+                throw error
+            }
+            commit(scope)
+            notifyCommitted(scope)
+            result
+        } catch (error: Throwable) {
+            if (scope.status == TransactionStatus.ACTIVE) {
+                rollbackAfterFailure(scope = scope, original = error)
+                notifyRolledBack(scope)
+            }
+            notifyFailed(scope = scope, error = error)
+            throw error
+        } finally {
+            popScope(scope)
+        }
+    }
+
+    private fun commit(scope: DefaultTransactionScope) {
+        scope.status = TransactionStatus.COMMITTING
+        var primaryFailure: Throwable? = null
+        var coordinatorInvoked = false
+        try {
+            scope.invokeBeforeCommit()
+            coordinatorInvoked = true
+            coordinator.commit(scope)
+            scope.status = TransactionStatus.COMMITTED
+            scope.invokeAfterCommit()
+        } catch (error: Throwable) {
+            primaryFailure = error
+            if (!coordinatorInvoked) {
+                rollbackBeforeParticipantCommit(scope = scope, original = error)
+            } else {
+                scope.status = TransactionStatus.FAILED
+            }
+            throw error
+        } finally {
+            finishScope(scope = scope, primary = primaryFailure)
+        }
+    }
+
+    private fun rollback(scope: DefaultTransactionScope) {
+        scope.status = TransactionStatus.ROLLING_BACK
+        var primaryFailure: Throwable? = null
+        try {
+            coordinator.rollback(scope)
+            scope.status = TransactionStatus.ROLLED_BACK
+            scope.invokeAfterRollback()
+        } catch (error: Throwable) {
+            primaryFailure = error
+            scope.status = TransactionStatus.FAILED
+            throw error
+        } finally {
+            finishScope(scope = scope, primary = primaryFailure)
+        }
+    }
+
+    private fun rollbackBeforeParticipantCommit(scope: DefaultTransactionScope, original: Throwable) {
+        scope.status = TransactionStatus.ROLLING_BACK
+        try {
+            coordinator.rollback(scope)
+            scope.status = TransactionStatus.ROLLED_BACK
+            scope.invokeAfterRollback()
+        } catch (rollbackError: Throwable) {
+            scope.status = TransactionStatus.FAILED
+            original.addSuppressed(rollbackError)
+        }
+    }
+
+    private fun rollbackAfterFailure(scope: DefaultTransactionScope, original: Throwable) {
+        try {
+            rollback(scope)
+        } catch (rollbackError: Throwable) {
+            original.addSuppressed(rollbackError)
+        }
+    }
+
+    private fun finishScope(scope: DefaultTransactionScope, primary: Throwable?) {
+        var completionFailure = primary
+        scope.invokeAfterCompletion().forEach { failure ->
+            completionFailure = appendFailure(completionFailure, failure)
+        }
+        closeAfterCompletion(scope)?.let { failure ->
+            completionFailure = appendFailure(completionFailure, failure)
+        }
+        if (primary == null && completionFailure != null) {
+            throw completionFailure
+        }
+    }
+
+    private fun closeAfterCompletion(scope: TransactionScope): Throwable? =
+        try {
+            coordinator.close(scope)
+            null
+        } catch (error: Throwable) {
+            error
+        }
+
+    private fun appendFailure(primary: Throwable?, secondary: Throwable): Throwable =
+        primary?.also { it.addSuppressed(secondary) } ?: secondary
+
+    private fun pushScope(scope: DefaultTransactionScope) {
+        currentScopes.get().addLast(scope)
+    }
+
+    private fun popScope(scope: DefaultTransactionScope) {
+        val stack = currentScopes.get()
+        if (stack.lastOrNull() === scope) {
+            stack.removeLast()
+        } else {
+            stack.remove(scope)
+        }
+        if (stack.isEmpty()) {
+            currentScopes.remove()
+        }
+    }
+
+    private fun currentActiveScope(): DefaultTransactionScope? =
+        currentScopes.get().lastOrNull()?.takeIf { it.status == TransactionStatus.ACTIVE }
+
+    private fun notifyBegan(scope: TransactionScope) {
+        notifyObservers { it.transactionBegan(scope) }
+    }
+
+    private fun notifyCommitted(scope: TransactionScope) {
+        notifyObservers { it.transactionCommitted(scope) }
+    }
+
+    private fun notifyRolledBack(scope: TransactionScope) {
+        notifyObservers { it.transactionRolledBack(scope) }
+    }
+
+    private fun notifyFailed(scope: TransactionScope, error: Throwable) {
+        notifyObservers { it.transactionFailed(scope = scope, error = error) }
+    }
+
+    private fun notifyObservers(notification: (TransactionObserver) -> Unit) {
+        observers.forEach { observer ->
+            runCatching {
+                notification(observer)
+            }
+        }
+    }
+}
+
+private class DefaultTransactionScope(
+    override val id: String,
+) : TransactionScope, TransactionResourceScope, TransactionSynchronizationScope {
+    private val registeredParticipants: MutableList<TransactionParticipant> = mutableListOf()
+    private val boundResources: MutableMap<Any, Any> = linkedMapOf()
+    private val registeredSynchronizations: MutableList<TransactionSynchronization> = mutableListOf()
+
+    override var status: TransactionStatus = TransactionStatus.ACTIVE
+
+    override var rollbackOnly: Boolean = false
+        private set
+
+    override val attributes: MutableMap<String, Any?> = linkedMapOf()
+
+    var rollbackOnlyReason: String? = null
+        private set
+
+    override val participants: List<TransactionParticipant>
+        get() = registeredParticipants.toList()
+
+    override fun register(participant: TransactionParticipant) {
+        ensureActive()
+        registeredParticipants += participant
+    }
+
+    override fun setRollbackOnly(reason: String?) {
+        ensureActive()
+        rollbackOnly = true
+        rollbackOnlyReason = reason
+    }
+
+    override fun getResource(key: Any): Any? =
+        boundResources[key]
+
+    override fun bindResource(key: Any, resource: Any) {
+        ensureActive()
+        boundResources[key] = resource
+    }
+
+    override fun unbindResource(key: Any): Any? {
+        return boundResources.remove(key)
+    }
+
+    override fun hasResource(key: Any): Boolean =
+        boundResources.containsKey(key)
+
+    override fun registerSynchronization(synchronization: TransactionSynchronization) {
+        ensureActive()
+        registeredSynchronizations += synchronization
+    }
+
+    fun invokeBeforeCommit() {
+        registeredSynchronizations.forEach { synchronization ->
+            synchronization.beforeCommit(this)
+        }
+    }
+
+    fun invokeAfterCommit() {
+        registeredSynchronizations.forEach { synchronization ->
+            synchronization.afterCommit(this)
+        }
+    }
+
+    fun invokeAfterRollback() {
+        registeredSynchronizations.asReversed().forEach { synchronization ->
+            synchronization.afterRollback(this)
+        }
+    }
+
+    fun invokeAfterCompletion(): List<TransactionSynchronizationException> =
+        registeredSynchronizations.asReversed().mapNotNull { synchronization ->
+            try {
+                synchronization.afterCompletion(this, status)
+                null
+            } catch (error: Throwable) {
+                TransactionSynchronizationException(
+                    transactionId = id,
+                    phase = "afterCompletion",
+                    cause = error,
+                )
+            }
+        }
+
+    private fun ensureActive() {
+        if (status != TransactionStatus.ACTIVE) {
+            throw TransactionClosedException(id, status)
+        }
+    }
+}
+
+private class NoTransactionScope : TransactionScope {
+    override val id: String = "none"
+
+    override val status: TransactionStatus = TransactionStatus.NONE
+
+    override val rollbackOnly: Boolean = false
+
+    override val attributes: MutableMap<String, Any?> = linkedMapOf()
+
+    override val participants: List<TransactionParticipant> = emptyList()
+
+    override fun register(participant: TransactionParticipant) {
+        throw NoActiveTransactionException()
+    }
+
+    override fun setRollbackOnly(reason: String?) {
+    }
+}
