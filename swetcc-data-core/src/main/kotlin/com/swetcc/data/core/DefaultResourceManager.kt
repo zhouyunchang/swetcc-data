@@ -53,28 +53,44 @@ public class DefaultResourceManager : ResourceManager {
     }
 
     public override fun close(key: ResourceKey): Boolean {
+        val closedPending = mutableListOf<PendingResolution>()
         val resource = synchronized(lock) {
+            pendingResolutionsByKey.remove(key)?.let { closedPending += it }
             resourcesByKey.remove(key)
-        } ?: return false
-
-        closeResource(key = key, resource = resource)?.let { failure ->
-            throw ResourceCloseException(
-                message = "Failed to close resource '${failure.key.id}'.",
-                cause = failure.error,
-            )
         }
-        return true
+
+        closedPending.forEach { pendingResolution ->
+            pendingResolution.close(ResourceManagerClosedException("Resource resolution for key '${key.id}' was closed."))
+        }
+
+        resource?.let { cachedResource ->
+            closeResource(key = key, resource = cachedResource)?.let { failure ->
+                throw ResourceCloseException(
+                    message = "Failed to close resource '${failure.key.id}'.",
+                    cause = failure.error,
+                )
+            }
+        }
+
+        return resource != null || closedPending.isNotEmpty()
     }
 
     public override fun close() {
+        val closedPending = mutableListOf<PendingResolution>()
         val resources = synchronized(lock) {
             if (closed) {
                 return
             }
             closed = true
+            closedPending += pendingResolutionsByKey.values
+            pendingResolutionsByKey.clear()
             resourcesByKey.entries.map { it.key to it.value }.also {
                 resourcesByKey.clear()
             }
+        }
+
+        closedPending.forEach { pendingResolution ->
+            pendingResolution.close(ResourceManagerClosedException())
         }
 
         val failures = resources.mapNotNull { (key, resource) -> closeResource(key = key, resource = resource) }
@@ -102,7 +118,7 @@ public class DefaultResourceManager : ResourceManager {
             val resource = resolveFreshResource(provider = provider, key = key)
             validateResourceKey(key = key, resource = resource, registration = provider.registration)
             cacheResolvedResource(key = key, resource = resource, pendingResolution = pendingResolution)
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             failPendingResolution(key = key, pendingResolution = pendingResolution, error = error)
             throw error
         }
@@ -112,18 +128,23 @@ public class DefaultResourceManager : ResourceManager {
         resource: Resource,
         pendingResolution: PendingResolution,
     ): Resource {
-        val accepted = synchronized(lock) {
-            pendingResolutionsByKey.remove(key)
-            if (closed) {
-                false
+        val rejected = synchronized(lock) {
+            if (pendingResolutionsByKey[key] !== pendingResolution) {
+                pendingResolution.closedError() ?: ResourceManagerClosedException(
+                    "Resource resolution for key '${key.id}' was closed before it completed.",
+                )
             } else {
-                resourcesByKey[key] = resource
-                true
+                pendingResolutionsByKey.remove(key)
+                if (closed) {
+                    ResourceManagerClosedException()
+                } else {
+                    resourcesByKey[key] = resource
+                    null
+                }
             }
         }
 
-        if (!accepted) {
-            val error = ResourceManagerClosedException()
+        rejected?.let { error ->
             pendingResolution.resource.completeExceptionally(error)
             try {
                 resource.close()
@@ -140,7 +161,7 @@ public class DefaultResourceManager : ResourceManager {
     private fun failPendingResolution(
         key: ResourceKey,
         pendingResolution: PendingResolution,
-        error: Exception,
+        error: Throwable,
     ) {
         synchronized(lock) {
             if (pendingResolutionsByKey[key] === pendingResolution) {
@@ -217,6 +238,15 @@ public class DefaultResourceManager : ResourceManager {
 
     private class PendingResolution {
         public val resource: CompletableFuture<Resource> = CompletableFuture()
+        @Volatile
+        private var closedError: ResourceManagerClosedException? = null
+
+        public fun close(error: ResourceManagerClosedException) {
+            closedError = error
+            resource.completeExceptionally(error)
+        }
+
+        public fun closedError(): ResourceManagerClosedException? = closedError
     }
 
     private data class CloseFailure(

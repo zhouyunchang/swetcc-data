@@ -1,9 +1,12 @@
 package com.swetcc.data.core
 
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.reflect.KClass
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -154,6 +157,42 @@ class DefaultResourceManagerTest {
     }
 
     @Test
+    fun providerAssertionErrorCleansPendingResolutionAndWakesSameKeyWaiter() {
+        val manager = DefaultResourceManager()
+        val key = AlphaKey("alpha-1")
+        val failure = AssertionError("boom")
+        val provider = BlockingProvider(AlphaKey::class, "alpha") { requestedKey, attempt ->
+            if (attempt == 1) {
+                throw failure
+            }
+            TestResource(requestedKey)
+        }
+        manager.register(provider)
+
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val resolving = executor.submit<Resource> { manager.resolve(key) }
+            assertTrue(provider.firstResolveStarted.await(5, TimeUnit.SECONDS))
+            val waiterThread = AtomicReference<Thread>()
+            val waiter = executor.submit<Resource> {
+                waiterThread.set(Thread.currentThread())
+                manager.resolve(key)
+            }
+            assertThreadWaits(waiterThread, "Same-key waiter should wait on the in-flight resolution.")
+
+            provider.releaseFirstResolve.countDown()
+
+            assertSame(failure, assertFutureFailsWith<AssertionError>(resolving))
+            assertSame(failure, assertFutureFailsWith<AssertionError>(waiter))
+            assertEquals(key, manager.resolve(key).key)
+            assertEquals(2, provider.resolveCount.get())
+        } finally {
+            provider.releaseFirstResolve.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
     fun resolvingResourceWithDifferentKeyThrowsAndDoesNotCacheResource() {
         val manager = DefaultResourceManager()
         val key = AlphaKey("alpha-1")
@@ -216,13 +255,100 @@ class DefaultResourceManagerTest {
             assertTrue(provider.firstResolveStarted.await(5, TimeUnit.SECONDS))
 
             assertTrue(
-                provider.secondResolveStarted.await(250, TimeUnit.MILLISECONDS),
+                provider.secondResolveStarted.await(5, TimeUnit.SECONDS),
                 "Second key should enter provider resolution while first key is still resolving.",
             )
             provider.releaseFirstResolve.countDown()
 
             assertEquals(firstKey, first.get(5, TimeUnit.SECONDS).key)
             assertEquals(secondKey, second.get(5, TimeUnit.SECONDS).key)
+            assertEquals(2, provider.resolveCount.get())
+        } finally {
+            provider.releaseFirstResolve.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun closingManagerWhileSameKeyWaiterIsPendingWakesWaiterWithClosedError() {
+        val manager = DefaultResourceManager()
+        val key = AlphaKey("alpha-1")
+        val provider = BlockingProvider(AlphaKey::class, "alpha") { requestedKey, _ -> TestResource(requestedKey) }
+        manager.register(provider)
+
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val resolving = executor.submit<Resource> { manager.resolve(key) }
+            assertTrue(provider.firstResolveStarted.await(5, TimeUnit.SECONDS))
+            val waiterThread = AtomicReference<Thread>()
+            val waiter = executor.submit<Resource> {
+                waiterThread.set(Thread.currentThread())
+                manager.resolve(key)
+            }
+            assertThreadWaits(waiterThread, "Same-key waiter should be pending before manager close.")
+
+            manager.close()
+
+            assertFutureFailsWith<ResourceManagerClosedException>(waiter)
+            provider.releaseFirstResolve.countDown()
+            assertFutureFailsWith<ResourceManagerClosedException>(resolving)
+            val returnedAfterClose = provider.firstReturnedResource as TestResource
+            assertEquals(1, returnedAfterClose.closeCount)
+        } finally {
+            provider.releaseFirstResolve.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun closingSingleKeyWhileResolutionIsPendingWakesWaiterWithClosedError() {
+        val manager = DefaultResourceManager()
+        val key = AlphaKey("alpha-1")
+        val provider = BlockingProvider(AlphaKey::class, "alpha") { requestedKey, _ -> TestResource(requestedKey) }
+        manager.register(provider)
+
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            executor.submit<Resource> { manager.resolve(key) }
+            assertTrue(provider.firstResolveStarted.await(5, TimeUnit.SECONDS))
+            val waiterThread = AtomicReference<Thread>()
+            val waiter = executor.submit<Resource> {
+                waiterThread.set(Thread.currentThread())
+                manager.resolve(key)
+            }
+            assertThreadWaits(waiterThread, "Same-key waiter should be pending before key close.")
+
+            assertTrue(manager.close(key))
+
+            assertFutureFailsWith<ResourceManagerClosedException>(waiter)
+        } finally {
+            provider.releaseFirstResolve.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun resourceReturnedAfterSingleKeyCloseIsClosedAndNotCached() {
+        val manager = DefaultResourceManager()
+        val key = AlphaKey("alpha-1")
+        val provider = BlockingProvider(AlphaKey::class, "alpha") { requestedKey, _ -> TestResource(requestedKey) }
+        manager.register(provider)
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val resolving = executor.submit<Resource> { manager.resolve(key) }
+            assertTrue(provider.firstResolveStarted.await(5, TimeUnit.SECONDS))
+
+            assertTrue(manager.close(key))
+            provider.releaseFirstResolve.countDown()
+
+            assertFutureFailsWith<ResourceManagerClosedException>(resolving)
+            val returnedAfterClose = provider.firstReturnedResource as TestResource
+            assertEquals(1, returnedAfterClose.closeCount)
+
+            val fresh = manager.resolve(key)
+
+            assertNotSame(returnedAfterClose, fresh)
             assertEquals(2, provider.resolveCount.get())
         } finally {
             provider.releaseFirstResolve.countDown()
@@ -389,5 +515,68 @@ class DefaultResourceManagerTest {
             }
             return TestResource(key)
         }
+    }
+
+    private class BlockingProvider<T : ResourceKey>(
+        keyType: KClass<T>,
+        alias: String,
+        private val factory: (T, Int) -> Resource,
+    ) : ResourceProvider<T> {
+        override val registration: ResourceRegistration<T> =
+            ResourceRegistration(keyType = keyType, alias = alias, description = "test provider")
+        val resolveCount: AtomicInteger = AtomicInteger(0)
+        val firstResolveStarted: CountDownLatch = CountDownLatch(1)
+        val releaseFirstResolve: CountDownLatch = CountDownLatch(1)
+
+        @Volatile
+        var firstReturnedResource: Resource? = null
+            private set
+
+        override fun resolve(key: T): Resource {
+            val attempt = resolveCount.incrementAndGet()
+            if (attempt == 1) {
+                firstResolveStarted.countDown()
+                releaseFirstResolve.await()
+            }
+            val resource = factory(key, attempt)
+            if (attempt == 1) {
+                firstReturnedResource = resource
+            }
+            return resource
+        }
+    }
+
+    private inline fun <reified T : Throwable> assertFutureFailsWith(future: Future<*>): T {
+        val error = assertFailsWith<ExecutionException> {
+            future.get(5, TimeUnit.SECONDS)
+        }
+        val cause = error.cause
+        assertTrue(cause is T, "Expected ${T::class.simpleName}, but was ${cause?.javaClass?.name}.")
+        return cause
+    }
+
+    private fun assertThreadWaits(thread: AtomicReference<Thread>, message: String) {
+        assertTrue(
+            waitUntil {
+                when (thread.get()?.state) {
+                    Thread.State.WAITING,
+                    Thread.State.TIMED_WAITING,
+                    -> true
+                    else -> false
+                }
+            },
+            message,
+        )
+    }
+
+    private fun waitUntil(condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            if (condition()) {
+                return true
+            }
+            Thread.sleep(10)
+        }
+        return condition()
     }
 }
