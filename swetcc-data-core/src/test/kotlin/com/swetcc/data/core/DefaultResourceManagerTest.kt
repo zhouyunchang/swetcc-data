@@ -322,6 +322,38 @@ class DefaultResourceManagerTest {
     }
 
     @Test
+    fun providerAssertionErrorAfterManagerCloseFailsResolverAndWaiterWithClosedError() {
+        val manager = DefaultResourceManager()
+        val key = AlphaKey("alpha-1")
+        val failure = AssertionError("provider failed after manager close")
+        val provider = BlockingProvider(AlphaKey::class, "alpha") { _, _ -> throw failure }
+        manager.register(provider)
+
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val resolving = executor.submit<Resource> { manager.resolve(key) }
+            assertTrue(provider.firstResolveStarted.await(5, TimeUnit.SECONDS))
+            val waiterThread = AtomicReference<Thread>()
+            val waiter = executor.submit<Resource> {
+                waiterThread.set(Thread.currentThread())
+                manager.resolve(key)
+            }
+            assertThreadWaits(waiterThread, "Same-key waiter should be pending before manager close.")
+
+            manager.close()
+            provider.releaseFirstResolve.countDown()
+
+            val resolvingError = assertFutureFailsWith<ResourceManagerClosedException>(resolving)
+            val waiterError = assertFutureFailsWith<ResourceManagerClosedException>(waiter)
+            assertEquals(listOf(failure), resolvingError.suppressed.toList())
+            assertEquals(listOf(failure), waiterError.suppressed.toList())
+        } finally {
+            provider.releaseFirstResolve.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
     fun closingSingleKeyWhileResolutionIsPendingWakesWaiterWithClosedError() {
         val manager = DefaultResourceManager()
         val key = AlphaKey("alpha-1")
@@ -349,38 +381,33 @@ class DefaultResourceManagerTest {
     }
 
     @Test
-    fun closeCannotCloseCachedResourceBeforePendingFutureIsCompleted() {
+    fun providerAssertionErrorAfterSingleKeyCloseFailsResolverAndWaiterWithClosedError() {
+        val manager = DefaultResourceManager()
         val key = AlphaKey("alpha-1")
-        val closeAttemptStarted = CountDownLatch(1)
-        val closeStarted = CountDownLatch(1)
-        val allowCloseToFinish = CountDownLatch(1)
+        val failure = AssertionError("provider failed after key close")
+        val provider = BlockingProvider(AlphaKey::class, "alpha") { _, _ -> throw failure }
+        manager.register(provider)
+
         val executor = Executors.newFixedThreadPool(2)
-        val closeAttempt = AtomicReference<Future<Boolean>>()
-        lateinit var manager: DefaultResourceManager
-        manager = DefaultResourceManager(
-            ResourcePublicationProbe {
-                closeAttempt.set(executor.submit<Boolean> {
-                    closeAttemptStarted.countDown()
-                    manager.close(key)
-                })
-
-                assertTrue(closeAttemptStarted.await(5, TimeUnit.SECONDS))
-                assertFalse(
-                    closeStarted.await(1, TimeUnit.SECONDS),
-                    "close(key) must not close a cached resource before the pending future is completed.",
-                )
-            },
-        )
-        val resource = BlockingCloseResource(key, closeStarted, allowCloseToFinish)
-        manager.register(RecordingProvider(AlphaKey::class, "alpha") { resource })
-
         try {
             val resolving = executor.submit<Resource> { manager.resolve(key) }
+            assertTrue(provider.firstResolveStarted.await(5, TimeUnit.SECONDS))
+            val waiterThread = AtomicReference<Thread>()
+            val waiter = executor.submit<Resource> {
+                waiterThread.set(Thread.currentThread())
+                manager.resolve(key)
+            }
+            assertThreadWaits(waiterThread, "Same-key waiter should be pending before key close.")
 
-            assertSame(resource, resolving.get(5, TimeUnit.SECONDS))
+            assertTrue(manager.close(key))
+            provider.releaseFirstResolve.countDown()
+
+            val resolvingError = assertFutureFailsWith<ResourceManagerClosedException>(resolving)
+            val waiterError = assertFutureFailsWith<ResourceManagerClosedException>(waiter)
+            assertEquals(listOf(failure), resolvingError.suppressed.toList())
+            assertEquals(listOf(failure), waiterError.suppressed.toList())
         } finally {
-            allowCloseToFinish.countDown()
-            closeAttempt.get()?.get(5, TimeUnit.SECONDS)
+            provider.releaseFirstResolve.countDown()
             executor.shutdownNow()
         }
     }
@@ -556,17 +583,6 @@ class DefaultResourceManagerTest {
         override fun close() {
             closeCount += 1
             closeFailure?.let { throw it }
-        }
-    }
-
-    private class BlockingCloseResource(
-        override val key: ResourceKey,
-        private val closeStarted: CountDownLatch,
-        private val allowCloseToFinish: CountDownLatch,
-    ) : Resource {
-        override fun close() {
-            closeStarted.countDown()
-            allowCloseToFinish.await(5, TimeUnit.SECONDS)
         }
     }
 

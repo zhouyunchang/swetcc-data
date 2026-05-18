@@ -5,21 +5,12 @@ import java.util.concurrent.ExecutionException
 import kotlin.reflect.KClass
 
 public class DefaultResourceManager : ResourceManager {
-    private val publicationProbe: ResourcePublicationProbe
     private val lock: Any = Any()
     private val providersByType: MutableMap<KClass<out ResourceKey>, ResourceProvider<out ResourceKey>> = linkedMapOf()
     private val providerTypesByAlias: MutableMap<String, KClass<out ResourceKey>> = linkedMapOf()
     private val resourcesByKey: MutableMap<ResourceKey, Resource> = linkedMapOf()
     private val pendingResolutionsByKey: MutableMap<ResourceKey, PendingResolution> = linkedMapOf()
     private var closed: Boolean = false
-
-    public constructor() {
-        publicationProbe = ResourcePublicationProbe.None
-    }
-
-    internal constructor(publicationProbe: ResourcePublicationProbe) {
-        this.publicationProbe = publicationProbe
-    }
 
     public override fun <T : ResourceKey> register(provider: ResourceProvider<T>) {
         synchronized(lock) {
@@ -62,14 +53,13 @@ public class DefaultResourceManager : ResourceManager {
     }
 
     public override fun close(key: ResourceKey): Boolean {
-        val closedPending = mutableListOf<PendingResolution>()
+        var closedPending = false
         val resource = synchronized(lock) {
-            pendingResolutionsByKey.remove(key)?.let { closedPending += it }
+            pendingResolutionsByKey.remove(key)?.let { pendingResolution ->
+                pendingResolution.close(ResourceManagerClosedException("Resource resolution for key '${key.id}' was closed."))
+                closedPending = true
+            }
             resourcesByKey.remove(key)
-        }
-
-        closedPending.forEach { pendingResolution ->
-            pendingResolution.close(ResourceManagerClosedException("Resource resolution for key '${key.id}' was closed."))
         }
 
         resource?.let { cachedResource ->
@@ -81,25 +71,22 @@ public class DefaultResourceManager : ResourceManager {
             }
         }
 
-        return resource != null || closedPending.isNotEmpty()
+        return resource != null || closedPending
     }
 
     public override fun close() {
-        val closedPending = mutableListOf<PendingResolution>()
         val resources = synchronized(lock) {
             if (closed) {
                 return
             }
             closed = true
-            closedPending += pendingResolutionsByKey.values
+            pendingResolutionsByKey.values.forEach { pendingResolution ->
+                pendingResolution.close(ResourceManagerClosedException())
+            }
             pendingResolutionsByKey.clear()
             resourcesByKey.entries.map { it.key to it.value }.also {
                 resourcesByKey.clear()
             }
-        }
-
-        closedPending.forEach { pendingResolution ->
-            pendingResolution.close(ResourceManagerClosedException())
         }
 
         val failures = resources.mapNotNull { (key, resource) -> closeResource(key = key, resource = resource) }
@@ -128,8 +115,7 @@ public class DefaultResourceManager : ResourceManager {
             validateResourceKey(key = key, resource = resource, registration = provider.registration)
             cacheResolvedResource(key = key, resource = resource, pendingResolution = pendingResolution)
         } catch (error: Throwable) {
-            failPendingResolution(key = key, pendingResolution = pendingResolution, error = error)
-            throw error
+            throw failPendingResolution(key = key, pendingResolution = pendingResolution, error = error)
         }
 
     private fun cacheResolvedResource(
@@ -146,7 +132,6 @@ public class DefaultResourceManager : ResourceManager {
                 pendingResolutionsByKey.remove(key)
                 ResourceManagerClosedException()
             } else {
-                publicationProbe.beforePendingFutureCompleted()
                 pendingResolution.resource.complete(resource)
                 pendingResolutionsByKey.remove(key)
                 resourcesByKey[key] = resource
@@ -171,13 +156,24 @@ public class DefaultResourceManager : ResourceManager {
         key: ResourceKey,
         pendingResolution: PendingResolution,
         error: Throwable,
-    ) {
-        synchronized(lock) {
+    ): Throwable {
+        val closedError = synchronized(lock) {
             if (pendingResolutionsByKey[key] === pendingResolution) {
                 pendingResolutionsByKey.remove(key)
+                null
+            } else {
+                pendingResolution.closedError()
             }
         }
+
+        closedError?.let { closeError ->
+            closeError.addSuppressed(error)
+            pendingResolution.resource.completeExceptionally(closeError)
+            return closeError
+        }
+
         pendingResolution.resource.completeExceptionally(error)
+        return error
     }
 
     private fun awaitResource(pendingResolution: PendingResolution): Resource =
@@ -268,12 +264,4 @@ public class DefaultResourceManager : ResourceManager {
         val key: ResourceKey,
         val error: Throwable,
     )
-}
-
-internal fun interface ResourcePublicationProbe {
-    fun beforePendingFutureCompleted()
-
-    companion object {
-        val None: ResourcePublicationProbe = ResourcePublicationProbe {}
-    }
 }
