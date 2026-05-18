@@ -4,6 +4,7 @@ import com.swetcc.data.core.Resource
 import com.swetcc.data.core.ResourceProvider
 import com.swetcc.data.core.ResourceRegistration
 import javax.sql.DataSource
+import javax.sql.XADataSource
 
 /**
  * Resolves JDBC [DataSource] resources from a construction-time snapshot.
@@ -22,8 +23,10 @@ import javax.sql.DataSource
  */
 public class JdbcDataSourceProvider(
     dataSources: Map<JdbcDataSourceKey, DataSource>,
+    xaDataSources: Map<JdbcDataSourceKey, XADataSource?> = emptyMap(),
 ) : ResourceProvider<JdbcDataSourceKey> {
     private val dataSources: Map<JdbcDataSourceKey, DataSource> = dataSources.toMap()
+    private val xaDataSources: Map<JdbcDataSourceKey, XADataSource?> = xaDataSources.toMap()
 
     override val registration: ResourceRegistration<JdbcDataSourceKey> =
         ResourceRegistration(
@@ -35,6 +38,10 @@ public class JdbcDataSourceProvider(
     override fun resolve(key: JdbcDataSourceKey): Resource {
         val dataSource = dataSources[key]
             ?: throw JdbcDataSourceNotFoundException(key = key, registeredKeys = dataSources.keys)
-        return JdbcDataSourceResource(key = key, dataSource = dataSource)
+        return JdbcDataSourceResource(
+            key = key,
+            dataSource = dataSource,
+            xaDataSource = xaDataSources[key],
+        )
     }
 }

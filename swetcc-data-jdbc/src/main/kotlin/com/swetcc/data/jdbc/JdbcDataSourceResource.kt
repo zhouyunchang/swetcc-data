@@ -2,6 +2,7 @@ package com.swetcc.data.jdbc
 
 import com.swetcc.data.core.Resource
 import javax.sql.DataSource
+import javax.sql.XADataSource
 
 /**
  * Resource wrapper for a provider-owned JDBC [DataSource] instance.
@@ -14,6 +15,7 @@ import javax.sql.DataSource
 public class JdbcDataSourceResource(
     override val key: JdbcDataSourceKey,
     public val dataSource: DataSource,
+    public val xaDataSource: XADataSource? = null,
 ) : Resource {
     override fun close() {
         if (dataSource is AutoCloseable) {
