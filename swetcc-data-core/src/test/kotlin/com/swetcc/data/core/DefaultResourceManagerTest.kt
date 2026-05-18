@@ -220,6 +220,27 @@ class DefaultResourceManagerTest {
     }
 
     @Test
+    fun wrongKeyResourceIsClosedAndCloseFailureIsSuppressedOnMismatch() {
+        val manager = DefaultResourceManager()
+        val requestedKey = AlphaKey("shared-id")
+        val returnedKey = BetaKey("shared-id")
+        val closeFailure = IllegalStateException("wrong resource close failed")
+        val wrongResource = TestResource(returnedKey, closeFailure = closeFailure)
+        val provider = RecordingProvider(AlphaKey::class, "alpha") { wrongResource }
+        manager.register(provider)
+
+        val error = assertFailsWith<ResourceKeyMismatchException> {
+            manager.resolve(requestedKey)
+        }
+
+        assertTrue(error.message.orEmpty().contains("AlphaKey"))
+        assertTrue(error.message.orEmpty().contains("BetaKey"))
+        assertTrue(error.message.orEmpty().contains(requestedKey.id))
+        assertEquals(1, wrongResource.closeCount)
+        assertEquals(listOf(closeFailure), error.suppressed.toList())
+    }
+
+    @Test
     fun concurrentResolvesForSameKeyCreateOneResource() {
         val manager = DefaultResourceManager()
         val key = AlphaKey("alpha-1")
@@ -323,6 +344,43 @@ class DefaultResourceManagerTest {
             assertFutureFailsWith<ResourceManagerClosedException>(waiter)
         } finally {
             provider.releaseFirstResolve.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun closeCannotCloseCachedResourceBeforePendingFutureIsCompleted() {
+        val key = AlphaKey("alpha-1")
+        val closeAttemptStarted = CountDownLatch(1)
+        val closeStarted = CountDownLatch(1)
+        val allowCloseToFinish = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        val closeAttempt = AtomicReference<Future<Boolean>>()
+        lateinit var manager: DefaultResourceManager
+        manager = DefaultResourceManager(
+            ResourcePublicationProbe {
+                closeAttempt.set(executor.submit<Boolean> {
+                    closeAttemptStarted.countDown()
+                    manager.close(key)
+                })
+
+                assertTrue(closeAttemptStarted.await(5, TimeUnit.SECONDS))
+                assertFalse(
+                    closeStarted.await(1, TimeUnit.SECONDS),
+                    "close(key) must not close a cached resource before the pending future is completed.",
+                )
+            },
+        )
+        val resource = BlockingCloseResource(key, closeStarted, allowCloseToFinish)
+        manager.register(RecordingProvider(AlphaKey::class, "alpha") { resource })
+
+        try {
+            val resolving = executor.submit<Resource> { manager.resolve(key) }
+
+            assertSame(resource, resolving.get(5, TimeUnit.SECONDS))
+        } finally {
+            allowCloseToFinish.countDown()
+            closeAttempt.get()?.get(5, TimeUnit.SECONDS)
             executor.shutdownNow()
         }
     }
@@ -446,6 +504,28 @@ class DefaultResourceManagerTest {
     }
 
     @Test
+    fun closingAllResourcesContinuesWhenCloseThrowsErrorAndAggregatesFailure() {
+        val manager = DefaultResourceManager()
+        val alphaKey = AlphaKey("alpha-1")
+        val betaKey = BetaKey("beta-1")
+        val alphaFailure = AssertionError("alpha close failed")
+        manager.register(RecordingProvider(AlphaKey::class, "alpha") { TestResource(it, closeFailure = alphaFailure) })
+        manager.register(RecordingProvider(BetaKey::class, "beta") { TestResource(it) })
+        val alpha = manager.resolve(alphaKey) as TestResource
+        val beta = manager.resolve(betaKey) as TestResource
+
+        val error = assertFailsWith<ResourceCloseException> {
+            manager.close()
+        }
+
+        assertTrue(error.message.orEmpty().contains("1"))
+        assertTrue(error.message.orEmpty().contains(alphaKey.id))
+        assertEquals(listOf(alphaFailure), error.suppressed.toList())
+        assertEquals(1, alpha.closeCount)
+        assertEquals(1, beta.closeCount)
+    }
+
+    @Test
     fun closedManagerRejectsRegisterAndResolve() {
         val manager = DefaultResourceManager()
         manager.close()
@@ -468,7 +548,7 @@ class DefaultResourceManagerTest {
 
     private class TestResource(
         override val key: ResourceKey,
-        private val closeFailure: Exception? = null,
+        private val closeFailure: Throwable? = null,
     ) : Resource {
         var closeCount: Int = 0
             private set
@@ -476,6 +556,17 @@ class DefaultResourceManagerTest {
         override fun close() {
             closeCount += 1
             closeFailure?.let { throw it }
+        }
+    }
+
+    private class BlockingCloseResource(
+        override val key: ResourceKey,
+        private val closeStarted: CountDownLatch,
+        private val allowCloseToFinish: CountDownLatch,
+    ) : Resource {
+        override fun close() {
+            closeStarted.countDown()
+            allowCloseToFinish.await(5, TimeUnit.SECONDS)
         }
     }
 

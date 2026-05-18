@@ -15,6 +15,10 @@ public interface ResourceManager : AutoCloseable {
     /**
      * Closes the cached resource for [key], or cancels an in-flight resolution
      * for [key]. Returns `true` when either a cached or pending entry existed.
+     *
+     * Calling this after [close] does not reopen the manager. Because [close]
+     * clears cached and pending entries, a closed manager normally returns
+     * `false` for [close] with a key.
      */
     public fun close(key: ResourceKey): Boolean
 

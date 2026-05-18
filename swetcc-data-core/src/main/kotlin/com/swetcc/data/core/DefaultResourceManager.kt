@@ -5,12 +5,21 @@ import java.util.concurrent.ExecutionException
 import kotlin.reflect.KClass
 
 public class DefaultResourceManager : ResourceManager {
+    private val publicationProbe: ResourcePublicationProbe
     private val lock: Any = Any()
     private val providersByType: MutableMap<KClass<out ResourceKey>, ResourceProvider<out ResourceKey>> = linkedMapOf()
     private val providerTypesByAlias: MutableMap<String, KClass<out ResourceKey>> = linkedMapOf()
     private val resourcesByKey: MutableMap<ResourceKey, Resource> = linkedMapOf()
     private val pendingResolutionsByKey: MutableMap<ResourceKey, PendingResolution> = linkedMapOf()
     private var closed: Boolean = false
+
+    public constructor() {
+        publicationProbe = ResourcePublicationProbe.None
+    }
+
+    internal constructor(publicationProbe: ResourcePublicationProbe) {
+        this.publicationProbe = publicationProbe
+    }
 
     public override fun <T : ResourceKey> register(provider: ResourceProvider<T>) {
         synchronized(lock) {
@@ -133,14 +142,15 @@ public class DefaultResourceManager : ResourceManager {
                 pendingResolution.closedError() ?: ResourceManagerClosedException(
                     "Resource resolution for key '${key.id}' was closed before it completed.",
                 )
-            } else {
+            } else if (closed) {
                 pendingResolutionsByKey.remove(key)
-                if (closed) {
-                    ResourceManagerClosedException()
-                } else {
-                    resourcesByKey[key] = resource
-                    null
-                }
+                ResourceManagerClosedException()
+            } else {
+                publicationProbe.beforePendingFutureCompleted()
+                pendingResolution.resource.complete(resource)
+                pendingResolutionsByKey.remove(key)
+                resourcesByKey[key] = resource
+                null
             }
         }
 
@@ -148,13 +158,12 @@ public class DefaultResourceManager : ResourceManager {
             pendingResolution.resource.completeExceptionally(error)
             try {
                 resource.close()
-            } catch (closeError: Exception) {
+            } catch (closeError: Throwable) {
                 error.addSuppressed(closeError)
             }
             throw error
         }
 
-        pendingResolution.resource.complete(resource)
         return resource
     }
 
@@ -190,7 +199,7 @@ public class DefaultResourceManager : ResourceManager {
         try {
             resource.close()
             null
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             CloseFailure(key = key, error = error)
         }
 
@@ -221,7 +230,13 @@ public class DefaultResourceManager : ResourceManager {
         registration: ResourceRegistration<out ResourceKey>,
     ) {
         if (resource.key != key) {
-            throw ResourceKeyMismatchException(requestedKey = key, resource = resource, registration = registration)
+            val error = ResourceKeyMismatchException(requestedKey = key, resource = resource, registration = registration)
+            try {
+                resource.close()
+            } catch (closeError: Throwable) {
+                error.addSuppressed(closeError)
+            }
+            throw error
         }
     }
 
@@ -251,6 +266,14 @@ public class DefaultResourceManager : ResourceManager {
 
     private data class CloseFailure(
         val key: ResourceKey,
-        val error: Exception,
+        val error: Throwable,
     )
+}
+
+internal fun interface ResourcePublicationProbe {
+    fun beforePendingFutureCompleted()
+
+    companion object {
+        val None: ResourcePublicationProbe = ResourcePublicationProbe {}
+    }
 }
