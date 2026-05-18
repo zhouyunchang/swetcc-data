@@ -12,6 +12,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertSame
+import kotlin.test.assertNotSame
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -49,6 +50,41 @@ class JdbcDataSourceProviderTest {
         val second = manager.resolve(key)
 
         assertSame(first, second)
+    }
+
+    @Test
+    fun publicConstructorSnapshotsInputDataSources() {
+        val key = JdbcDataSourceKey("primary")
+        val originalDataSource = FakeDataSource()
+        val replacementDataSource = FakeDataSource()
+        val registrations = mutableMapOf<JdbcDataSourceKey, DataSource>(key to originalDataSource)
+        val provider = JdbcDataSourceProvider(registrations)
+        registrations[key] = replacementDataSource
+
+        val resource = assertIs<JdbcDataSourceResource>(provider.resolve(key))
+
+        assertSame(originalDataSource, resource.dataSource)
+    }
+
+    @Test
+    fun closeThenResolveReturnsNewWrapperForSameProviderOwnedDataSourceInstance() {
+        val key = JdbcDataSourceKey("primary")
+        val dataSource = CloseableDataSource()
+        val manager = DefaultResourceManager()
+        manager.register(
+            JdbcDataSources.builder()
+                .register(key, dataSource)
+                .provider(),
+        )
+        val first = assertIs<JdbcDataSourceResource>(manager.resolve(key))
+
+        assertTrue(manager.close(key))
+        val second = assertIs<JdbcDataSourceResource>(manager.resolve(key))
+
+        assertEquals(1, dataSource.closeCount)
+        assertNotSame(first, second)
+        assertSame(dataSource, first.dataSource)
+        assertSame(dataSource, second.dataSource)
     }
 
     @Test

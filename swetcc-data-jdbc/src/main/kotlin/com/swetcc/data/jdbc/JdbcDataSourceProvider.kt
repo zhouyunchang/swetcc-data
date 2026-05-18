@@ -5,9 +5,26 @@ import com.swetcc.data.core.ResourceProvider
 import com.swetcc.data.core.ResourceRegistration
 import javax.sql.DataSource
 
+/**
+ * Resolves JDBC [DataSource] resources from a construction-time snapshot.
+ *
+ * This provider owns the registered [DataSource] instances, not factories. The
+ * public constructor defensively copies [dataSources], so later mutations to a
+ * caller-owned mutable map do not change the provider's registry.
+ *
+ * Closing a resolved [JdbcDataSourceResource] closes the underlying [DataSource]
+ * when it implements [AutoCloseable]. Treat that close as the terminal lifecycle
+ * event for the provider-owned [DataSource] instance. Because this provider keeps
+ * the instance itself, `ResourceManager.close(key)` evicts and closes the current
+ * resource wrapper, but a later resolve for the same key creates a new wrapper
+ * around the same [DataSource] instance. Introduce a factory-based provider if
+ * fresh [DataSource] instances are required after close.
+ */
 public class JdbcDataSourceProvider(
-    private val dataSources: Map<JdbcDataSourceKey, DataSource>,
+    dataSources: Map<JdbcDataSourceKey, DataSource>,
 ) : ResourceProvider<JdbcDataSourceKey> {
+    private val dataSources: Map<JdbcDataSourceKey, DataSource> = dataSources.toMap()
+
     override val registration: ResourceRegistration<JdbcDataSourceKey> =
         ResourceRegistration(
             keyType = JdbcDataSourceKey::class,
