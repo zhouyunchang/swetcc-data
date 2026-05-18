@@ -18,7 +18,7 @@ public class DefaultResourceManager : ResourceManager {
             val registration = provider.registration
             if (providersByType.containsKey(registration.keyType)) {
                 throw DuplicateResourceProviderException(
-                    "Resource provider already registered for key type '${registration.keyType.resourceKeyTypeName()}'.",
+                    "Resource provider already registered for key type '${registration.keyType.simpleName ?: registration.keyType}'.",
                 )
             }
             if (providerTypesByAlias.containsKey(registration.alias)) {
@@ -35,16 +35,16 @@ public class DefaultResourceManager : ResourceManager {
         val plan = synchronized(lock) {
             ensureOpen()
             resourcesByKey[key]?.let { return it }
-            pendingResolutionsByKey[key]?.let { return@synchronized ResolvePlan.Await(it) }
+            pendingResolutionsByKey[key]?.let { return@synchronized AwaitResolution(it) }
             val provider = findProvider(key)
             val pendingResolution = PendingResolution()
             pendingResolutionsByKey[key] = pendingResolution
-            ResolvePlan.Resolve(provider = provider, pendingResolution = pendingResolution)
+            ProviderResolution(provider = provider, pendingResolution = pendingResolution)
         }
 
         return when (plan) {
-            is ResolvePlan.Await -> awaitResource(plan.pendingResolution)
-            is ResolvePlan.Resolve -> resolveAndCache(
+            is AwaitResolution -> awaitResource(plan.pendingResolution)
+            is ProviderResolution -> resolveAndCache(
                 key = key,
                 provider = plan.provider,
                 pendingResolution = plan.pendingResolution,
@@ -236,16 +236,16 @@ public class DefaultResourceManager : ResourceManager {
         }
     }
 
-    private sealed interface ResolvePlan {
-        public data class Await(
-            public val pendingResolution: PendingResolution,
-        ) : ResolvePlan
+    private sealed interface ResolvePlan
 
-        public data class Resolve(
-            public val provider: ResourceProvider<out ResourceKey>,
-            public val pendingResolution: PendingResolution,
-        ) : ResolvePlan
-    }
+    private class AwaitResolution(
+        val pendingResolution: PendingResolution,
+    ) : ResolvePlan
+
+    private class ProviderResolution(
+        val provider: ResourceProvider<out ResourceKey>,
+        val pendingResolution: PendingResolution,
+    ) : ResolvePlan
 
     private class PendingResolution {
         public val resource: CompletableFuture<Resource> = CompletableFuture()
