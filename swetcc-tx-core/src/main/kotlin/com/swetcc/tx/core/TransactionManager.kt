@@ -9,4 +9,9 @@ public interface TransactionManager {
         propagation: TransactionPropagation = TransactionPropagation.REQUIRED,
         block: TransactionScope.() -> T,
     ): T
+
+    public suspend fun <T> inTransaction(
+        propagation: TransactionPropagation = TransactionPropagation.REQUIRED,
+        block: suspend TransactionScope.() -> T,
+    ): T
 }

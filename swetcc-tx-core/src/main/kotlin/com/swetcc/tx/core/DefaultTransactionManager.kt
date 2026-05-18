@@ -1,6 +1,10 @@
 package com.swetcc.tx.core
 
+import kotlinx.coroutines.ThreadContextElement
+import kotlinx.coroutines.withContext
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 public class DefaultTransactionManager(
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
@@ -52,6 +56,48 @@ public class DefaultTransactionManager(
                 }
                 NoTransactionScope().block()
             }
+
+            TransactionPropagation.NOT_SUPPORTED -> withSuspendedScopes(block)
+        }
+
+    public override suspend fun <T> inTransaction(
+        propagation: TransactionPropagation,
+        block: suspend TransactionScope.() -> T,
+    ): T =
+        when (propagation) {
+            TransactionPropagation.REQUIRED -> {
+                val existing = currentActiveScope()
+                if (existing != null) {
+                    existing.block()
+                } else {
+                    executeNewSuspendScope(block)
+                }
+            }
+
+            TransactionPropagation.REQUIRES_NEW -> executeNewSuspendScope(block)
+
+            TransactionPropagation.SUPPORTS -> {
+                val existing = currentActiveScope()
+                if (existing != null) {
+                    existing.block()
+                } else {
+                    withSuspendedScopes(block)
+                }
+            }
+
+            TransactionPropagation.MANDATORY -> {
+                val existing = currentActiveScope() ?: throw NoExistingTransactionException()
+                existing.block()
+            }
+
+            TransactionPropagation.NEVER -> {
+                if (currentActiveScope() != null) {
+                    throw ExistingTransactionForbiddenException()
+                }
+                withSuspendedScopes(block)
+            }
+
+            TransactionPropagation.NOT_SUPPORTED -> withSuspendedScopes(block)
         }
 
     private fun <T> executeNewScope(block: TransactionScope.() -> T): T {
@@ -78,6 +124,35 @@ public class DefaultTransactionManager(
             throw error
         } finally {
             popScope(scope)
+        }
+    }
+
+    private suspend fun <T> executeNewSuspendScope(block: suspend TransactionScope.() -> T): T {
+        val scope = DefaultTransactionScope(id = idGenerator())
+        val newStack = snapshotScopes().also { it.addLast(scope) }
+        return withContext(TransactionThreadContextElement(currentScopes, newStack)) {
+            notifyBegan(scope)
+            try {
+                val result = scope.block()
+                if (scope.rollbackOnly) {
+                    val error = RollbackOnlyTransactionException(scope.id, scope.rollbackOnlyReason)
+                    rollbackAfterFailure(scope = scope, original = error)
+                    notifyRolledBack(scope)
+                    throw error
+                }
+                commit(scope)
+                notifyCommitted(scope)
+                result
+            } catch (error: Throwable) {
+                if (scope.status == TransactionStatus.ACTIVE) {
+                    rollbackAfterFailure(scope = scope, original = error)
+                    notifyRolledBack(scope)
+                }
+                notifyFailed(scope = scope, error = error)
+                throw error
+            } finally {
+                popScope(scope)
+            }
         }
     }
 
@@ -182,6 +257,32 @@ public class DefaultTransactionManager(
 
     private fun currentActiveScope(): DefaultTransactionScope? =
         currentScopes.get().lastOrNull()?.takeIf { it.status == TransactionStatus.ACTIVE }
+
+    private fun snapshotScopes(): ArrayDeque<DefaultTransactionScope> =
+        ArrayDeque(currentScopes.get())
+
+    private fun restoreScopes(scopes: ArrayDeque<DefaultTransactionScope>) {
+        if (scopes.isEmpty()) {
+            currentScopes.remove()
+        } else {
+            currentScopes.set(ArrayDeque(scopes))
+        }
+    }
+
+    private fun <T> withSuspendedScopes(block: TransactionScope.() -> T): T {
+        val previous = snapshotScopes()
+        currentScopes.set(ArrayDeque())
+        return try {
+            NoTransactionScope().block()
+        } finally {
+            restoreScopes(previous)
+        }
+    }
+
+    private suspend fun <T> withSuspendedScopes(block: suspend TransactionScope.() -> T): T =
+        withContext(TransactionThreadContextElement(currentScopes, ArrayDeque())) {
+            NoTransactionScope().block()
+        }
 
     private fun notifyBegan(scope: TransactionScope) {
         notifyObservers { it.transactionBegan(scope) }
@@ -314,5 +415,27 @@ private class NoTransactionScope : TransactionScope {
     }
 
     override fun setRollbackOnly(reason: String?) {
+    }
+}
+
+private class TransactionThreadContextElement(
+    private val threadLocal: ThreadLocal<ArrayDeque<DefaultTransactionScope>>,
+    private val scopes: ArrayDeque<DefaultTransactionScope>,
+) : ThreadContextElement<ArrayDeque<DefaultTransactionScope>>,
+    AbstractCoroutineContextElement(TransactionThreadContextElement) {
+    companion object Key : CoroutineContext.Key<TransactionThreadContextElement>
+
+    override fun updateThreadContext(context: CoroutineContext): ArrayDeque<DefaultTransactionScope> {
+        val previous = ArrayDeque(threadLocal.get())
+        threadLocal.set(ArrayDeque(scopes))
+        return previous
+    }
+
+    override fun restoreThreadContext(context: CoroutineContext, oldState: ArrayDeque<DefaultTransactionScope>) {
+        if (oldState.isEmpty()) {
+            threadLocal.remove()
+        } else {
+            threadLocal.set(oldState)
+        }
     }
 }

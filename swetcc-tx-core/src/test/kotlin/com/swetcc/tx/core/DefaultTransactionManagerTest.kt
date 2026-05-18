@@ -1,5 +1,8 @@
 package com.swetcc.tx.core
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -329,6 +332,39 @@ class DefaultTransactionManagerTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun notSupportedSuspendsCurrentScopeAndRestoresItAfterward() {
+        val manager = DefaultTransactionManager(idGenerator = { "tx-not-supported" })
+
+        manager.transaction {
+            val outerScope = this
+            val result = manager.transaction(TransactionPropagation.NOT_SUPPORTED) {
+                assertTrue(!active)
+                assertNull(manager.currentOrNull())
+
+                "outside"
+            }
+
+            assertEquals("outside", result)
+            assertSame(outerScope, manager.current())
+        }
+    }
+
+    @Test
+    fun suspendTransactionKeepsCurrentScopeAcrossCoroutineDispatch() = runBlocking {
+        val manager = DefaultTransactionManager(idGenerator = { "tx-coroutine" })
+
+        manager.inTransaction {
+            val scope = this
+
+            withContext(Dispatchers.Default) {
+                assertSame(scope, manager.currentOrNull())
+            }
+        }
+
+        assertNull(manager.currentOrNull())
     }
 
     @Test

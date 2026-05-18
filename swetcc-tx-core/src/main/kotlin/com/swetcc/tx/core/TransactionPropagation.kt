@@ -6,4 +6,5 @@ public enum class TransactionPropagation {
     SUPPORTS,
     MANDATORY,
     NEVER,
+    NOT_SUPPORTED,
 }
