@@ -626,6 +626,42 @@ class DefaultTransactionManagerTest {
     }
 
     @Test
+    fun transactionManagerCreatesCoordinatorForEachNewTransactionScope() {
+        val events = mutableListOf<String>()
+        var created = 0
+        val manager = DefaultTransactionManager(
+            idGenerator = incrementalIds("tx-factory-1", "tx-factory-2"),
+            coordinatorFactory = TransactionCoordinatorFactory {
+                created += 1
+                val coordinatorIndex = created
+                object : TransactionCoordinator {
+                    override fun commit(scope: TransactionScope) {
+                        events += "coordinator-$coordinatorIndex.commit:${scope.id}"
+                    }
+
+                    override fun rollback(scope: TransactionScope) {
+                        events += "coordinator-$coordinatorIndex.rollback:${scope.id}"
+                    }
+                }
+            },
+        )
+
+        manager.transaction {
+        }
+        manager.transaction {
+        }
+
+        assertEquals(2, created)
+        assertEquals(
+            listOf(
+                "coordinator-1.commit:tx-factory-1",
+                "coordinator-2.commit:tx-factory-2",
+            ),
+            events,
+        )
+    }
+
+    @Test
     fun transactionScopeCarriesAttributesAcrossNestedWork() {
         val manager = DefaultTransactionManager(idGenerator = { "tx-11" })
 

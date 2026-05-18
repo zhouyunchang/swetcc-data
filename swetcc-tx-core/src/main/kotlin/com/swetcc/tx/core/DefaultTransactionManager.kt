@@ -8,9 +8,21 @@ import kotlin.coroutines.CoroutineContext
 
 public class DefaultTransactionManager(
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
-    private val coordinator: TransactionCoordinator = DefaultTransactionCoordinator(),
+    private val coordinatorFactory: TransactionCoordinatorFactory = TransactionCoordinatorFactory {
+        DefaultTransactionCoordinator()
+    },
     private val observers: List<TransactionObserver> = emptyList(),
 ) : TransactionManager {
+    public constructor(
+        idGenerator: () -> String = { UUID.randomUUID().toString() },
+        coordinator: TransactionCoordinator,
+        observers: List<TransactionObserver> = emptyList(),
+    ) : this(
+        idGenerator = idGenerator,
+        coordinatorFactory = TransactionCoordinatorFactory { coordinator },
+        observers = observers,
+    )
+
     private val currentScopes: ThreadLocal<ArrayDeque<DefaultTransactionScope>> =
         ThreadLocal.withInitial { ArrayDeque() }
 
@@ -102,22 +114,23 @@ public class DefaultTransactionManager(
 
     private fun <T> executeNewScope(block: TransactionScope.() -> T): T {
         val scope = DefaultTransactionScope(id = idGenerator())
+        val coordinator = coordinatorFactory.create()
         pushScope(scope)
         notifyBegan(scope)
         return try {
             val result = scope.block()
             if (scope.rollbackOnly) {
                 val error = RollbackOnlyTransactionException(scope.id, scope.rollbackOnlyReason)
-                rollbackAfterFailure(scope = scope, original = error)
+                rollbackAfterFailure(coordinator = coordinator, scope = scope, original = error)
                 notifyRolledBack(scope)
                 throw error
             }
-            commit(scope)
+            commit(coordinator = coordinator, scope = scope)
             notifyCommitted(scope)
             result
         } catch (error: Throwable) {
             if (scope.status == TransactionStatus.ACTIVE) {
-                rollbackAfterFailure(scope = scope, original = error)
+                rollbackAfterFailure(coordinator = coordinator, scope = scope, original = error)
                 notifyRolledBack(scope)
             }
             notifyFailed(scope = scope, error = error)
@@ -129,6 +142,7 @@ public class DefaultTransactionManager(
 
     private suspend fun <T> executeNewSuspendScope(block: suspend TransactionScope.() -> T): T {
         val scope = DefaultTransactionScope(id = idGenerator())
+        val coordinator = coordinatorFactory.create()
         val newStack = snapshotScopes().also { it.addLast(scope) }
         return withContext(TransactionThreadContextElement(currentScopes, newStack)) {
             notifyBegan(scope)
@@ -136,16 +150,16 @@ public class DefaultTransactionManager(
                 val result = scope.block()
                 if (scope.rollbackOnly) {
                     val error = RollbackOnlyTransactionException(scope.id, scope.rollbackOnlyReason)
-                    rollbackAfterFailure(scope = scope, original = error)
+                    rollbackAfterFailure(coordinator = coordinator, scope = scope, original = error)
                     notifyRolledBack(scope)
                     throw error
                 }
-                commit(scope)
+                commit(coordinator = coordinator, scope = scope)
                 notifyCommitted(scope)
                 result
             } catch (error: Throwable) {
                 if (scope.status == TransactionStatus.ACTIVE) {
-                    rollbackAfterFailure(scope = scope, original = error)
+                    rollbackAfterFailure(coordinator = coordinator, scope = scope, original = error)
                     notifyRolledBack(scope)
                 }
                 notifyFailed(scope = scope, error = error)
@@ -156,7 +170,7 @@ public class DefaultTransactionManager(
         }
     }
 
-    private fun commit(scope: DefaultTransactionScope) {
+    private fun commit(coordinator: TransactionCoordinator, scope: DefaultTransactionScope) {
         scope.status = TransactionStatus.COMMITTING
         var primaryFailure: Throwable? = null
         var coordinatorInvoked = false
@@ -169,17 +183,17 @@ public class DefaultTransactionManager(
         } catch (error: Throwable) {
             primaryFailure = error
             if (!coordinatorInvoked) {
-                rollbackBeforeParticipantCommit(scope = scope, original = error)
+                rollbackBeforeParticipantCommit(coordinator = coordinator, scope = scope, original = error)
             } else {
                 scope.status = TransactionStatus.FAILED
             }
             throw error
         } finally {
-            finishScope(scope = scope, primary = primaryFailure)
+            finishScope(coordinator = coordinator, scope = scope, primary = primaryFailure)
         }
     }
 
-    private fun rollback(scope: DefaultTransactionScope) {
+    private fun rollback(coordinator: TransactionCoordinator, scope: DefaultTransactionScope) {
         scope.status = TransactionStatus.ROLLING_BACK
         var primaryFailure: Throwable? = null
         try {
@@ -191,11 +205,15 @@ public class DefaultTransactionManager(
             scope.status = TransactionStatus.FAILED
             throw error
         } finally {
-            finishScope(scope = scope, primary = primaryFailure)
+            finishScope(coordinator = coordinator, scope = scope, primary = primaryFailure)
         }
     }
 
-    private fun rollbackBeforeParticipantCommit(scope: DefaultTransactionScope, original: Throwable) {
+    private fun rollbackBeforeParticipantCommit(
+        coordinator: TransactionCoordinator,
+        scope: DefaultTransactionScope,
+        original: Throwable,
+    ) {
         scope.status = TransactionStatus.ROLLING_BACK
         try {
             coordinator.rollback(scope)
@@ -207,20 +225,28 @@ public class DefaultTransactionManager(
         }
     }
 
-    private fun rollbackAfterFailure(scope: DefaultTransactionScope, original: Throwable) {
+    private fun rollbackAfterFailure(
+        coordinator: TransactionCoordinator,
+        scope: DefaultTransactionScope,
+        original: Throwable,
+    ) {
         try {
-            rollback(scope)
+            rollback(coordinator = coordinator, scope = scope)
         } catch (rollbackError: Throwable) {
             original.addSuppressed(rollbackError)
         }
     }
 
-    private fun finishScope(scope: DefaultTransactionScope, primary: Throwable?) {
+    private fun finishScope(
+        coordinator: TransactionCoordinator,
+        scope: DefaultTransactionScope,
+        primary: Throwable?,
+    ) {
         var completionFailure = primary
         scope.invokeAfterCompletion().forEach { failure ->
             completionFailure = appendFailure(completionFailure, failure)
         }
-        closeAfterCompletion(scope)?.let { failure ->
+        closeAfterCompletion(coordinator = coordinator, scope = scope)?.let { failure ->
             completionFailure = appendFailure(completionFailure, failure)
         }
         if (primary == null && completionFailure != null) {
@@ -228,7 +254,7 @@ public class DefaultTransactionManager(
         }
     }
 
-    private fun closeAfterCompletion(scope: TransactionScope): Throwable? =
+    private fun closeAfterCompletion(coordinator: TransactionCoordinator, scope: TransactionScope): Throwable? =
         try {
             coordinator.close(scope)
             null
