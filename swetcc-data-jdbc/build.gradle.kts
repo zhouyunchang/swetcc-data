@@ -5,4 +5,10 @@ plugins {
 
 dependencies {
     api(project(":swetcc-data-core"))
+
+    testImplementation(kotlin("test-junit5"))
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
