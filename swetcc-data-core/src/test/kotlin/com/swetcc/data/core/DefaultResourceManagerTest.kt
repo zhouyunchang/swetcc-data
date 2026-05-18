@@ -1,5 +1,9 @@
 package com.swetcc.data.core
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.reflect.KClass
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -92,6 +96,48 @@ class DefaultResourceManagerTest {
     }
 
     @Test
+    fun providerUntypedBridgeUsesRegistrationKeyTypeEvenWhenSupportsIsOverridden() {
+        val provider = object : ResourceProvider<AlphaKey> {
+            override val registration: ResourceRegistration<AlphaKey> =
+                ResourceRegistration(keyType = AlphaKey::class, alias = "alpha", description = "test provider")
+
+            override fun supports(key: ResourceKey): Boolean = true
+
+            override fun resolve(key: AlphaKey): Resource = TestResource(key)
+        }
+
+        val error = assertFailsWith<ProviderKeyTypeMismatchException> {
+            provider.resolveUntyped(BetaKey("beta-1"))
+        }
+
+        assertTrue(error.message.orEmpty().contains("alpha"))
+        assertTrue(error.message.orEmpty().contains("BetaKey"))
+    }
+
+    @Test
+    fun resourceRegistrationSupportsOnlyExactKeyType() {
+        val registration = ResourceRegistration(keyType = ParentKey::class, alias = "parent")
+
+        assertTrue(registration.supports(ParentKey("parent-1")))
+        assertFalse(registration.supports(ChildKey("child-1")))
+    }
+
+    @Test
+    fun managerDoesNotFallbackToPolymorphicProviderRegistration() {
+        val manager = DefaultResourceManager()
+        val childKey = ChildKey("child-1")
+        val provider = RecordingProvider(ParentKey::class, "parent") { TestResource(it) }
+        manager.register(provider)
+
+        val error = assertFailsWith<ResourceProviderNotFoundException> {
+            manager.resolve(childKey)
+        }
+
+        assertTrue(error.message.orEmpty().contains("ChildKey"))
+        assertTrue(provider.resolvedKeys.isEmpty())
+    }
+
+    @Test
     fun providerResolveFailureIsWrapped() {
         val manager = DefaultResourceManager()
         val key = AlphaKey("alpha-1")
@@ -105,6 +151,83 @@ class DefaultResourceManagerTest {
 
         assertSame(failure, error.cause)
         assertTrue(error.message.orEmpty().contains(key.id))
+    }
+
+    @Test
+    fun resolvingResourceWithDifferentKeyThrowsAndDoesNotCacheResource() {
+        val manager = DefaultResourceManager()
+        val key = AlphaKey("alpha-1")
+        val wrongKey = AlphaKey("alpha-2")
+        var attempts = 0
+        val provider = RecordingProvider(AlphaKey::class, "alpha") { requestedKey ->
+            attempts += 1
+            if (attempts == 1) {
+                TestResource(wrongKey)
+            } else {
+                TestResource(requestedKey)
+            }
+        }
+        manager.register(provider)
+
+        val error = assertFailsWith<ResourceException> {
+            manager.resolve(key)
+        }
+
+        assertTrue(error.message.orEmpty().contains("alpha"))
+        assertTrue(error.message.orEmpty().contains(key.id))
+        assertTrue(error.message.orEmpty().contains(wrongKey.id))
+        assertEquals(key, manager.resolve(key).key)
+        assertEquals(listOf(key, key), provider.resolvedKeys)
+    }
+
+    @Test
+    fun concurrentResolvesForSameKeyCreateOneResource() {
+        val manager = DefaultResourceManager()
+        val key = AlphaKey("alpha-1")
+        val provider = ConcurrentProvider(AlphaKey::class, "alpha")
+        manager.register(provider)
+
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val first = executor.submit<Resource> { manager.resolve(key) }
+            val second = executor.submit<Resource> { manager.resolve(key) }
+            assertTrue(provider.firstResolveStarted.await(5, TimeUnit.SECONDS))
+            provider.releaseFirstResolve.countDown()
+
+            assertSame(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS))
+            assertEquals(1, provider.resolveCount.get())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun concurrentResolvesForDifferentKeysDoNotHoldManagerWideLockDuringProviderResolution() {
+        val manager = DefaultResourceManager()
+        val firstKey = AlphaKey("alpha-1")
+        val secondKey = AlphaKey("alpha-2")
+        val provider = ConcurrentProvider(AlphaKey::class, "alpha")
+        manager.register(provider)
+
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val first = executor.submit<Resource> { manager.resolve(firstKey) }
+            val second = executor.submit<Resource> { manager.resolve(secondKey) }
+            assertTrue(provider.firstResolveStarted.await(5, TimeUnit.SECONDS))
+
+            assertTrue(
+                provider.secondResolveStarted.await(250, TimeUnit.MILLISECONDS),
+                "Second key should enter provider resolution while first key is still resolving.",
+            )
+            provider.releaseFirstResolve.countDown()
+
+            assertEquals(firstKey, first.get(5, TimeUnit.SECONDS).key)
+            assertEquals(secondKey, second.get(5, TimeUnit.SECONDS).key)
+            assertEquals(2, provider.resolveCount.get())
+        } finally {
+            provider.releaseFirstResolve.countDown()
+            executor.shutdownNow()
+        }
     }
 
     @Test
@@ -123,6 +246,24 @@ class DefaultResourceManagerTest {
 
         assertNotSame(first, second)
         assertEquals(2, provider.resolvedKeys.size)
+    }
+
+    @Test
+    fun closingSingleKeyReportsResourceCloseFailure() {
+        val manager = DefaultResourceManager()
+        val key = AlphaKey("alpha-1")
+        val failure = IllegalStateException("alpha close failed")
+        val provider = RecordingProvider(AlphaKey::class, "alpha") { TestResource(it, closeFailure = failure) }
+        manager.register(provider)
+        val resource = manager.resolve(key) as TestResource
+
+        val error = assertFailsWith<ResourceException> {
+            manager.close(key)
+        }
+
+        assertTrue(error.message.orEmpty().contains(key.id))
+        assertSame(failure, error.cause)
+        assertEquals(1, resource.closeCount)
     }
 
     @Test
@@ -151,6 +292,34 @@ class DefaultResourceManagerTest {
     }
 
     @Test
+    fun closingAllResourcesAttemptsEveryCloseAndAggregatesFailures() {
+        val manager = DefaultResourceManager()
+        val alphaKey = AlphaKey("alpha-1")
+        val betaKey = BetaKey("beta-1")
+        val parentKey = ParentKey("parent-1")
+        val alphaFailure = IllegalStateException("alpha close failed")
+        val betaFailure = IllegalArgumentException("beta close failed")
+        manager.register(RecordingProvider(AlphaKey::class, "alpha") { TestResource(it, closeFailure = alphaFailure) })
+        manager.register(RecordingProvider(BetaKey::class, "beta") { TestResource(it, closeFailure = betaFailure) })
+        manager.register(RecordingProvider(ParentKey::class, "parent") { TestResource(it) })
+        val alpha = manager.resolve(alphaKey) as TestResource
+        val beta = manager.resolve(betaKey) as TestResource
+        val parent = manager.resolve(parentKey) as TestResource
+
+        val error = assertFailsWith<ResourceException> {
+            manager.close()
+        }
+
+        assertTrue(error.message.orEmpty().contains("2"))
+        assertTrue(error.message.orEmpty().contains(alphaKey.id))
+        assertTrue(error.message.orEmpty().contains(betaKey.id))
+        assertEquals(setOf(alphaFailure, betaFailure), error.suppressed.toSet())
+        assertEquals(1, alpha.closeCount)
+        assertEquals(1, beta.closeCount)
+        assertEquals(1, parent.closeCount)
+    }
+
+    @Test
     fun closedManagerRejectsRegisterAndResolve() {
         val manager = DefaultResourceManager()
         manager.close()
@@ -167,14 +336,20 @@ class DefaultResourceManagerTest {
 
     private data class BetaKey(override val id: String) : ResourceKey
 
+    private open class ParentKey(override val id: String) : ResourceKey
+
+    private class ChildKey(id: String) : ParentKey(id)
+
     private class TestResource(
         override val key: ResourceKey,
+        private val closeFailure: Exception? = null,
     ) : Resource {
         var closeCount: Int = 0
             private set
 
         override fun close() {
             closeCount += 1
+            closeFailure?.let { throw it }
         }
     }
 
@@ -190,6 +365,29 @@ class DefaultResourceManagerTest {
         override fun resolve(key: T): Resource {
             resolvedKeys += key
             return factory(key)
+        }
+    }
+
+    private class ConcurrentProvider<T : ResourceKey>(
+        keyType: KClass<T>,
+        alias: String,
+    ) : ResourceProvider<T> {
+        override val registration: ResourceRegistration<T> =
+            ResourceRegistration(keyType = keyType, alias = alias, description = "test provider")
+        val resolveCount: AtomicInteger = AtomicInteger(0)
+        val firstResolveStarted: CountDownLatch = CountDownLatch(1)
+        val secondResolveStarted: CountDownLatch = CountDownLatch(1)
+        val releaseFirstResolve: CountDownLatch = CountDownLatch(1)
+
+        override fun resolve(key: T): Resource {
+            val count = resolveCount.incrementAndGet()
+            if (count == 1) {
+                firstResolveStarted.countDown()
+                releaseFirstResolve.await(5, TimeUnit.SECONDS)
+            } else {
+                secondResolveStarted.countDown()
+            }
+            return TestResource(key)
         }
     }
 }

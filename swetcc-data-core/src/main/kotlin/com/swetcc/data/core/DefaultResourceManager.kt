@@ -1,5 +1,7 @@
 package com.swetcc.data.core
 
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import kotlin.reflect.KClass
 
 public class DefaultResourceManager : ResourceManager {
@@ -7,6 +9,7 @@ public class DefaultResourceManager : ResourceManager {
     private val providersByType: MutableMap<KClass<out ResourceKey>, ResourceProvider<out ResourceKey>> = linkedMapOf()
     private val providerTypesByAlias: MutableMap<String, KClass<out ResourceKey>> = linkedMapOf()
     private val resourcesByKey: MutableMap<ResourceKey, Resource> = linkedMapOf()
+    private val pendingResolutionsByKey: MutableMap<ResourceKey, PendingResolution> = linkedMapOf()
     private var closed: Boolean = false
 
     public override fun <T : ResourceKey> register(provider: ResourceProvider<T>) {
@@ -29,14 +32,23 @@ public class DefaultResourceManager : ResourceManager {
     }
 
     public override fun resolve(key: ResourceKey): Resource {
-        synchronized(lock) {
+        val plan = synchronized(lock) {
             ensureOpen()
             resourcesByKey[key]?.let { return it }
+            pendingResolutionsByKey[key]?.let { return@synchronized ResolvePlan.Await(it) }
             val provider = findProvider(key)
-            val resource = resolveFreshResource(provider = provider, key = key)
+            val pendingResolution = PendingResolution()
+            pendingResolutionsByKey[key] = pendingResolution
+            ResolvePlan.Resolve(provider = provider, pendingResolution = pendingResolution)
+        }
 
-            resourcesByKey[key] = resource
-            return resource
+        return when (plan) {
+            is ResolvePlan.Await -> awaitResource(plan.pendingResolution)
+            is ResolvePlan.Resolve -> resolveAndCache(
+                key = key,
+                provider = plan.provider,
+                pendingResolution = plan.pendingResolution,
+            )
         }
     }
 
@@ -45,7 +57,12 @@ public class DefaultResourceManager : ResourceManager {
             resourcesByKey.remove(key)
         } ?: return false
 
-        resource.close()
+        closeResource(key = key, resource = resource)?.let { failure ->
+            throw ResourceCloseException(
+                message = "Failed to close resource '${failure.key.id}'.",
+                cause = failure.error,
+            )
+        }
         return true
     }
 
@@ -55,12 +72,15 @@ public class DefaultResourceManager : ResourceManager {
                 return
             }
             closed = true
-            resourcesByKey.values.toList().also {
+            resourcesByKey.entries.map { it.key to it.value }.also {
                 resourcesByKey.clear()
             }
         }
 
-        resources.forEach { it.close() }
+        val failures = resources.mapNotNull { (key, resource) -> closeResource(key = key, resource = resource) }
+        if (failures.isNotEmpty()) {
+            throw aggregateCloseException(failures)
+        }
     }
 
     private fun ensureOpen() {
@@ -71,8 +91,94 @@ public class DefaultResourceManager : ResourceManager {
 
     private fun findProvider(key: ResourceKey): ResourceProvider<out ResourceKey> =
         providersByType[key::class]
-            ?: providersByType.values.firstOrNull { it.supports(key) }
             ?: throw ResourceProviderNotFoundException(key)
+
+    private fun resolveAndCache(
+        key: ResourceKey,
+        provider: ResourceProvider<out ResourceKey>,
+        pendingResolution: PendingResolution,
+    ): Resource =
+        try {
+            val resource = resolveFreshResource(provider = provider, key = key)
+            validateResourceKey(key = key, resource = resource, registration = provider.registration)
+            cacheResolvedResource(key = key, resource = resource, pendingResolution = pendingResolution)
+        } catch (error: Exception) {
+            failPendingResolution(key = key, pendingResolution = pendingResolution, error = error)
+            throw error
+        }
+
+    private fun cacheResolvedResource(
+        key: ResourceKey,
+        resource: Resource,
+        pendingResolution: PendingResolution,
+    ): Resource {
+        val accepted = synchronized(lock) {
+            pendingResolutionsByKey.remove(key)
+            if (closed) {
+                false
+            } else {
+                resourcesByKey[key] = resource
+                true
+            }
+        }
+
+        if (!accepted) {
+            val error = ResourceManagerClosedException()
+            pendingResolution.resource.completeExceptionally(error)
+            try {
+                resource.close()
+            } catch (closeError: Exception) {
+                error.addSuppressed(closeError)
+            }
+            throw error
+        }
+
+        pendingResolution.resource.complete(resource)
+        return resource
+    }
+
+    private fun failPendingResolution(
+        key: ResourceKey,
+        pendingResolution: PendingResolution,
+        error: Exception,
+    ) {
+        synchronized(lock) {
+            if (pendingResolutionsByKey[key] === pendingResolution) {
+                pendingResolutionsByKey.remove(key)
+            }
+        }
+        pendingResolution.resource.completeExceptionally(error)
+    }
+
+    private fun awaitResource(pendingResolution: PendingResolution): Resource =
+        try {
+            pendingResolution.resource.get()
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw ResourceException("Interrupted while waiting for resource resolution.", error)
+        } catch (error: ExecutionException) {
+            val cause = error.cause
+            when (cause) {
+                is RuntimeException -> throw cause
+                is Error -> throw cause
+                else -> throw ResourceException("Resource resolution failed.", cause)
+            }
+        }
+
+    private fun closeResource(key: ResourceKey, resource: Resource): CloseFailure? =
+        try {
+            resource.close()
+            null
+        } catch (error: Exception) {
+            CloseFailure(key = key, error = error)
+        }
+
+    private fun aggregateCloseException(failures: List<CloseFailure>): ResourceCloseException {
+        val ids = failures.joinToString(separator = ", ") { "'${it.key.id}'" }
+        val error = ResourceCloseException("Failed to close ${failures.size} resources: $ids.")
+        failures.forEach { error.addSuppressed(it.error) }
+        return error
+    }
 
     private fun resolveFreshResource(
         provider: ResourceProvider<out ResourceKey>,
@@ -87,4 +193,34 @@ public class DefaultResourceManager : ResourceManager {
         } catch (error: Exception) {
             throw ResourceResolveException(key = key, registration = provider.registration, cause = error)
         }
+
+    private fun validateResourceKey(
+        key: ResourceKey,
+        resource: Resource,
+        registration: ResourceRegistration<out ResourceKey>,
+    ) {
+        if (resource.key != key) {
+            throw ResourceKeyMismatchException(requestedKey = key, resource = resource, registration = registration)
+        }
+    }
+
+    private sealed interface ResolvePlan {
+        public data class Await(
+            public val pendingResolution: PendingResolution,
+        ) : ResolvePlan
+
+        public data class Resolve(
+            public val provider: ResourceProvider<out ResourceKey>,
+            public val pendingResolution: PendingResolution,
+        ) : ResolvePlan
+    }
+
+    private class PendingResolution {
+        public val resource: CompletableFuture<Resource> = CompletableFuture()
+    }
+
+    private data class CloseFailure(
+        val key: ResourceKey,
+        val error: Exception,
+    )
 }

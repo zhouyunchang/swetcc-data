@@ -8,7 +8,7 @@ public interface ResourceProvider<T : ResourceKey> {
     public fun supports(key: ResourceKey): Boolean = registration.supports(key)
 
     public fun resolveUntyped(key: ResourceKey): Resource {
-        if (!supports(key)) {
+        if (!registration.supports(key)) {
             throw ProviderKeyTypeMismatchException(registration = registration, key = key)
         }
 

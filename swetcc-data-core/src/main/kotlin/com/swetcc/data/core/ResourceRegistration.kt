@@ -11,5 +11,5 @@ public data class ResourceRegistration<T : ResourceKey>(
         require(alias.isNotBlank()) { "Resource provider alias must not be blank." }
     }
 
-    public fun supports(key: ResourceKey): Boolean = keyType.isInstance(key)
+    public fun supports(key: ResourceKey): Boolean = key::class == keyType
 }
