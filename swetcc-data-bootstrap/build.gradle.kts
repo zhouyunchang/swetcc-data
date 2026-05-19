@@ -4,14 +4,20 @@ plugins {
 }
 
 dependencies {
-    implementation(project(":swetcc-data-core"))
-    implementation(project(":swetcc-data-jdbc"))
-    implementation(project(":swetcc-tx-core"))
-    implementation(project(":swetcc-tx-jdbc"))
-    implementation(project(":swetcc-tx-integration"))
-    implementation(project(":swetcc-tx-narayana"))
-    implementation(project(":swetcc-data-mybatis"))
-    implementation(project(":swetcc-data-hibernate-core"))
-    implementation(project(":swetcc-data-hibernate-tx"))
-    implementation(project(":swetcc-data-hibernate"))
+    api(project(":swetcc-data-core"))
+    api(project(":swetcc-data-jdbc"))
+    api(project(":swetcc-tx-core"))
+    api(project(":swetcc-tx-jdbc"))
+    api(project(":swetcc-tx-integration"))
+    api(project(":swetcc-tx-narayana"))
+    api(project(":swetcc-data-mybatis"))
+    api(project(":swetcc-data-hibernate-core"))
+    api(project(":swetcc-data-hibernate-tx"))
+    api(project(":swetcc-data-hibernate"))
+
+    testImplementation(kotlin("test-junit5"))
+}
+
+tasks.test {
+    useJUnitPlatform()
 }

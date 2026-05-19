@@ -29,6 +29,11 @@ This repository is an independent Gradle multi-module scaffold for the next-gene
 | `swetcc-data-hibernate` | Public Hibernate composition module. |
 | `swetcc-data-bootstrap` | Bootstrap/composition module for wiring feature modules together. It is not a BOM and does not intentionally expose every underlying module as public API. |
 
+## Architecture And Examples
+
+- [Architecture](docs/architecture.md) describes the resource/mapping/runtime composition split.
+- [Examples](docs/examples.md) shows separate registration and explicit `(mappingId, resourceKey)` execution.
+
 ## Dependency Direction And Boundaries
 
 Data/resource registration is independent from mapping registration. Mapping managers such as MyBatis or Hibernate integration components must not select data sources themselves; they consume already-resolved resources through the appropriate data and transaction integration layers.
